@@ -66,11 +66,56 @@ pub fn apply_patches(
         patches_by_file.entry(key).or_default().push(comment);
     }
 
+    let canonical_repo_root = repo_root.canonicalize().map_err(|e| {
+        ArgusError::Config(format!(
+            "failed to resolve repository root {}: {e}",
+            repo_root.display()
+        ))
+    })?;
+
     // Process each file
     for (file_path_str, mut file_comments) in patches_by_file {
-        let full_path = repo_root.join(&file_path_str);
+        let rel_path = Path::new(&file_path_str);
+        let has_parent_dir = rel_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        if rel_path.is_absolute() || has_parent_dir {
+            for comment in &file_comments {
+                skipped.push(SkippedPatch {
+                    file_path: file_path_str.clone(),
+                    line: comment.line as usize,
+                    reason: "path escapes repository root".to_string(),
+                });
+            }
+            continue;
+        }
 
-        let file_content = match std::fs::read_to_string(&full_path) {
+        let full_path = repo_root.join(rel_path);
+        let canonical_full_path = match full_path.canonicalize() {
+            Ok(p) => p,
+            Err(e) => {
+                for comment in &file_comments {
+                    skipped.push(SkippedPatch {
+                        file_path: file_path_str.clone(),
+                        line: comment.line as usize,
+                        reason: format!("cannot read file: {e}"),
+                    });
+                }
+                continue;
+            }
+        };
+        if !canonical_full_path.starts_with(&canonical_repo_root) {
+            for comment in &file_comments {
+                skipped.push(SkippedPatch {
+                    file_path: file_path_str.clone(),
+                    line: comment.line as usize,
+                    reason: "path escapes repository root".to_string(),
+                });
+            }
+            continue;
+        }
+
+        let file_content = match std::fs::read_to_string(&canonical_full_path) {
             Ok(content) => content,
             Err(e) => {
                 for comment in &file_comments {
@@ -89,6 +134,7 @@ pub fn apply_patches(
         // Sort by line number descending (bottom-up) to avoid offset issues
         file_comments.sort_by_key(|c| std::cmp::Reverse(c.line));
 
+        let mut file_applied = 0usize;
         for comment in &file_comments {
             let patch_content = comment.patch.as_deref().unwrap();
             let target_line = comment.line as usize;
@@ -122,11 +168,16 @@ pub fn apply_patches(
                 patch_lines.iter().map(|l| l.to_string()),
             );
 
+            file_applied += 1;
             applied.push(AppliedPatch {
                 file_path: file_path_str.clone(),
                 line: target_line,
                 message: comment.message.clone(),
             });
+        }
+
+        if file_applied == 0 {
+            continue;
         }
 
         // Write the modified file back
@@ -135,8 +186,11 @@ pub fn apply_patches(
         } else {
             lines.join("\n")
         };
-        std::fs::write(&full_path, new_content).map_err(|e| {
-            ArgusError::Config(format!("failed to write {}: {e}", full_path.display()))
+        std::fs::write(&canonical_full_path, new_content).map_err(|e| {
+            ArgusError::Config(format!(
+                "failed to write {}: {e}",
+                canonical_full_path.display()
+            ))
         })?;
     }
 
@@ -276,5 +330,41 @@ mod tests {
             content.contains("keep_me()"),
             "multi-line patch must not overwrite subsequent lines"
         );
+    }
+
+    #[test]
+    fn test_rejects_path_traversal_outside_repo() {
+        let parent = tempfile::tempdir().unwrap();
+        let repo_root = parent.path().join("repo");
+        std::fs::create_dir_all(&repo_root).unwrap();
+        let outside = parent.path().join("secret.txt");
+        std::fs::write(&outside, "do-not-touch\n").unwrap();
+
+        let comments = vec![make_comment(
+            "../secret.txt",
+            1,
+            Some("hacked"),
+            "escape attempt",
+        )];
+
+        let result = apply_patches(&comments, &repo_root).unwrap();
+        assert_eq!(result.applied.len(), 0);
+        assert_eq!(result.skipped.len(), 1);
+        assert!(result.skipped[0].reason.contains("escapes repository root"));
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "do-not-touch\n");
+    }
+
+    #[test]
+    fn test_out_of_range_patch_does_not_rewrite_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("crlf.rs");
+        let original = "fn main() {}\r\n";
+        std::fs::write(&file_path, original).unwrap();
+
+        let comments = vec![make_comment("crlf.rs", 99, Some("nope"), "out of range")];
+        let result = apply_patches(&comments, dir.path()).unwrap();
+        assert_eq!(result.applied.len(), 0);
+        assert_eq!(result.skipped.len(), 1);
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), original);
     }
 }
