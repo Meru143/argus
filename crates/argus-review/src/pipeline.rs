@@ -527,7 +527,11 @@ impl ReviewPipeline {
                 },
             ];
             match self
-                .chat_with_rate_limit_retries(summary_messages, &mut llm_calls, &mut llm_retries)
+                .chat_text_with_rate_limit_retries(
+                    summary_messages,
+                    &mut llm_calls,
+                    &mut llm_retries,
+                )
                 .await
             {
                 Ok(text) => {
@@ -635,13 +639,39 @@ impl ReviewPipeline {
         llm_calls: &mut usize,
         llm_retries: &mut usize,
     ) -> Result<String, ArgusError> {
+        self.chat_with_format_and_retries(messages, true, llm_calls, llm_retries)
+            .await
+    }
+
+    async fn chat_text_with_rate_limit_retries(
+        &self,
+        messages: Vec<ChatMessage>,
+        llm_calls: &mut usize,
+        llm_retries: &mut usize,
+    ) -> Result<String, ArgusError> {
+        self.chat_with_format_and_retries(messages, false, llm_calls, llm_retries)
+            .await
+    }
+
+    async fn chat_with_format_and_retries(
+        &self,
+        messages: Vec<ChatMessage>,
+        json_mode: bool,
+        llm_calls: &mut usize,
+        llm_retries: &mut usize,
+    ) -> Result<String, ArgusError> {
         const MAX_RETRIES: u32 = 3;
         const INITIAL_BACKOFF_MS: u64 = 1000;
 
         let mut attempt: u32 = 0;
         loop {
             *llm_calls += 1;
-            match self.llm.chat(messages.clone()).await {
+            let result = if json_mode {
+                self.llm.chat(messages.clone()).await
+            } else {
+                self.llm.chat_text(messages.clone()).await
+            };
+            match result {
                 Ok(response) => return Ok(response),
                 Err(err) if is_rate_limit_error(&err) && attempt < MAX_RETRIES => {
                     *llm_retries += 1;
@@ -918,10 +948,119 @@ fn tag_rule_matches(comments: &mut [ReviewComment], rules: &[Rule]) {
     }
 }
 
+/// Extract candidate identifier/entity terms from changed lines in a diff.
+fn extract_diff_query_terms(diff: &FileDiff) -> Vec<String> {
+    const STOP_WORDS: &[&str] = &[
+        "async",
+        "await",
+        "bool",
+        "break",
+        "case",
+        "catch",
+        "class",
+        "const",
+        "continue",
+        "crate",
+        "default",
+        "defer",
+        "elif",
+        "else",
+        "enum",
+        "export",
+        "extends",
+        "false",
+        "finally",
+        "from",
+        "func",
+        "function",
+        "impl",
+        "import",
+        "interface",
+        "match",
+        "module",
+        "none",
+        "null",
+        "package",
+        "pass",
+        "private",
+        "protected",
+        "public",
+        "raise",
+        "return",
+        "self",
+        "some",
+        "static",
+        "string",
+        "struct",
+        "super",
+        "switch",
+        "this",
+        "throw",
+        "trait",
+        "true",
+        "type",
+        "typeof",
+        "undefined",
+        "unsafe",
+        "usize",
+        "void",
+        "where",
+        "while",
+        "with",
+        "yield",
+    ];
+    const GENERIC_STEMS: &[&str] = &["lib", "mod", "main", "index", "init", "__init__"];
+
+    let mut seen = std::collections::HashSet::new();
+    let mut terms = Vec::new();
+
+    for hunk in &diff.hunks {
+        for line in hunk.content.lines() {
+            if !(line.starts_with('+') || line.starts_with('-'))
+                || line.starts_with("+++")
+                || line.starts_with("---")
+            {
+                continue;
+            }
+            for token in line[1..].split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+                if token.len() < 4 || token.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                let lower = token.to_ascii_lowercase();
+                if STOP_WORDS.contains(&lower.as_str()) {
+                    continue;
+                }
+                if seen.insert(lower) {
+                    terms.push(token.to_string());
+                    if terms.len() >= 8 {
+                        return terms;
+                    }
+                }
+            }
+        }
+    }
+
+    if terms.is_empty() {
+        let target_path = if diff.is_deleted_file {
+            &diff.old_path
+        } else {
+            &diff.new_path
+        };
+        if let Some(stem) = target_path.file_stem().and_then(|s| s.to_str()) {
+            let lower = stem.to_ascii_lowercase();
+            if !stem.is_empty() && stem != "null" && !GENERIC_STEMS.contains(&lower.as_str()) {
+                terms.push(stem.to_string());
+            }
+        }
+    }
+
+    terms
+}
+
 /// Build related code context from the search index for the given diffs.
 ///
-/// For each file in the diff, performs a keyword search for its entity names.
-/// Returns the top 3 results formatted for inclusion in the review prompt.
+/// For each file in the diff, performs a keyword search for its changed symbols/entities.
+/// Returns the top 3 non-self results formatted for inclusion in the review prompt.
 fn build_related_code_context(diffs: &[FileDiff], index_path: &std::path::Path) -> Option<String> {
     let index = match argus_codelens::store::CodeIndex::open(index_path) {
         Ok(idx) => idx,
@@ -929,25 +1068,37 @@ fn build_related_code_context(diffs: &[FileDiff], index_path: &std::path::Path) 
     };
 
     let mut context_parts = Vec::new();
+    let mut seen_chunks = std::collections::HashSet::new();
 
     for diff in diffs {
-        let file_name = diff
-            .new_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        if file_name.is_empty() {
+        let diff_path = if diff.is_deleted_file {
+            &diff.old_path
+        } else {
+            &diff.new_path
+        };
+        if diff_path.as_os_str().is_empty() || diff_path == std::path::Path::new("/dev/null") {
             continue;
         }
 
-        let results = match index.keyword_search(file_name, 3) {
+        let query_terms = extract_diff_query_terms(diff);
+        if query_terms.is_empty() {
+            continue;
+        }
+        let query = query_terms.join(" ");
+
+        // Over-fetch so chunks belonging to `diff_path` itself do not starve non-self hits
+        let results = match index.keyword_search(&query, 15) {
             Ok(r) => r,
             Err(_) => continue,
         };
 
+        let mut added_for_diff = 0usize;
         for hit in &results {
             // Don't include the file being reviewed as "related code"
-            if hit.chunk.file_path == diff.new_path {
+            if hit.chunk.file_path == *diff_path {
+                continue;
+            }
+            if !seen_chunks.insert((hit.chunk.file_path.clone(), hit.chunk.start_line)) {
                 continue;
             }
             context_parts.push(format!(
@@ -957,6 +1108,10 @@ fn build_related_code_context(diffs: &[FileDiff], index_path: &std::path::Path) 
                 hit.chunk.start_line,
                 hit.chunk.content,
             ));
+            added_for_diff += 1;
+            if added_for_diff >= 3 {
+                break;
+            }
         }
     }
 
@@ -1876,5 +2031,63 @@ mod tests {
         assert!(!is_rate_limit_error(&ArgusError::Git(
             "not an llm error".into(),
         )));
+    }
+
+    #[test]
+    fn related_code_context_finds_other_file_despite_self_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_path = dir.path().join("index.db");
+        let index = argus_codelens::store::CodeIndex::open(&index_path).unwrap();
+
+        index
+            .record_file(std::path::Path::new("src/auth.rs"), "h1")
+            .unwrap();
+        index
+            .record_file(std::path::Path::new("src/session.rs"), "h2")
+            .unwrap();
+
+        for i in 1..=4 {
+            let self_chunk = argus_codelens::chunker::CodeChunk {
+                file_path: PathBuf::from("src/auth.rs"),
+                start_line: i * 10,
+                end_line: i * 10 + 5,
+                entity_name: format!("auth_fn_{i}"),
+                entity_type: "function".into(),
+                language: "rust".into(),
+                content: format!("fn auth_fn_{i}() {{ verify_session_token(); }}"),
+                context_header: "# File: src/auth.rs".into(),
+                content_hash: format!("self_{i}"),
+            };
+            index.insert_chunk(&self_chunk, &[0.1, 0.2]).unwrap();
+        }
+
+        let related_chunk = argus_codelens::chunker::CodeChunk {
+            file_path: PathBuf::from("src/session.rs"),
+            start_line: 1,
+            end_line: 6,
+            entity_name: "verify_session_token".into(),
+            entity_type: "function".into(),
+            language: "rust".into(),
+            content: "pub fn verify_session_token(tok: &str) -> bool { true }".into(),
+            context_header: "# File: src/session.rs".into(),
+            content_hash: "rel_1".into(),
+        };
+        index.insert_chunk(&related_chunk, &[0.1, 0.2]).unwrap();
+
+        let diffs = argus_difflens::parser::parse_unified_diff(
+            "diff --git a/src/auth.rs b/src/auth.rs\n\
+             --- a/src/auth.rs\n\
+             +++ b/src/auth.rs\n\
+             @@ -10,2 +10,3 @@\n\
+              fn auth_fn_1() {\n\
+             +    verify_session_token(raw_token);\n\
+              }\n",
+        )
+        .unwrap();
+
+        let ctx = build_related_code_context(&diffs, &index_path).unwrap();
+        assert!(ctx.contains("verify_session_token"));
+        assert!(ctx.contains("src/session.rs"));
+        assert!(!ctx.contains("src/auth.rs"));
     }
 }

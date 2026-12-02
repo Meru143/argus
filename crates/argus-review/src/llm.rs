@@ -194,15 +194,36 @@ impl LlmClient {
     ///
     /// Returns [`ArgusError::Llm`] on HTTP errors or response parsing failures.
     pub async fn chat(&self, messages: Vec<ChatMessage>) -> Result<String, ArgusError> {
+        self.chat_with_format(messages, true).await
+    }
+
+    /// Send a chat request expecting plain text (without forcing JSON output).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArgusError::Llm`] on HTTP errors or response parsing failures.
+    pub async fn chat_text(&self, messages: Vec<ChatMessage>) -> Result<String, ArgusError> {
+        self.chat_with_format(messages, false).await
+    }
+
+    async fn chat_with_format(
+        &self,
+        messages: Vec<ChatMessage>,
+        json_mode: bool,
+    ) -> Result<String, ArgusError> {
         match self.provider {
-            Provider::OpenAi => self.chat_openai(messages).await,
+            Provider::OpenAi => self.chat_openai(messages, json_mode).await,
             Provider::Anthropic => self.chat_anthropic(messages).await,
             Provider::Gemini => self.chat_gemini(messages).await,
             Provider::Ollama => self.chat_ollama(messages).await,
         }
     }
 
-    async fn chat_openai(&self, messages: Vec<ChatMessage>) -> Result<String, ArgusError> {
+    async fn chat_openai(
+        &self,
+        messages: Vec<ChatMessage>,
+        json_mode: bool,
+    ) -> Result<String, ArgusError> {
         let api_key = self.api_key.as_deref().ok_or_else(|| {
             ArgusError::Llm(
                 "OpenAI API key required. Set it in .argus.toml or export OPENAI_API_KEY".into(),
@@ -213,12 +234,7 @@ impl LlmClient {
             versioned_base_url(self.base_url.as_deref(), "https://api.openai.com", "/v1");
         let url = format!("{base_url}/chat/completions");
 
-        let body = serde_json::json!({
-            "model": self.model,
-            "messages": messages,
-            "temperature": 0.1,
-            "response_format": { "type": "json_object" },
-        });
+        let body = build_openai_request_body(&self.model, &messages, json_mode);
 
         let mut request = self.client.post(&url);
         request = request.header("Authorization", format!("Bearer {api_key}"));
@@ -529,6 +545,22 @@ impl LlmClient {
 
         Ok(content.to_string())
     }
+}
+
+fn build_openai_request_body(
+    model: &str,
+    messages: &[ChatMessage],
+    json_mode: bool,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "temperature": 0.1,
+    });
+    if json_mode {
+        body["response_format"] = serde_json::json!({ "type": "json_object" });
+    }
+    body
 }
 
 fn sanitize_provider_error(
@@ -1268,5 +1300,19 @@ mod tests {
 
         assert!(sanitized.contains("[REDACTED]"));
         assert!(!sanitized.contains(api_key));
+    }
+
+    #[test]
+    fn openai_request_body_toggles_json_mode() {
+        let messages = vec![ChatMessage {
+            role: Role::User,
+            content: "Summarize this review".into(),
+        }];
+
+        let json_body = build_openai_request_body("gpt-4o", &messages, true);
+        assert_eq!(json_body["response_format"]["type"], "json_object");
+
+        let text_body = build_openai_request_body("gpt-4o", &messages, false);
+        assert!(text_body.get("response_format").is_none());
     }
 }
